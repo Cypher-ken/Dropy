@@ -33,7 +33,7 @@ ALLOWED_HOSTS = [
     host.strip()
     for host in os.environ.get(
         'ALLOWED_HOSTS',
-        'droppy-1dlt.onrender.com,127.0.0.1,localhost',
+        'dropy-a4fn.onrender.com,127.0.0.1,localhost',
     ).split(',')
     if host.strip()
 ]
