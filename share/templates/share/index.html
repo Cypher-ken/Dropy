@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LocalDrop — Fast P2P File Share</title>
+    <style>
+        :root {
+            --bg: #0f172a;
+            --surface: #1e293b;
+            --surface-hover: #334155;
+            --accent: #38bdf8;
+            --text: #f8fafc;
+            --muted: #94a3b8;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+        body {
+            background: var(--bg);
+            color: var(--text);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+        }
+        .header { text-align: center; margin-bottom: 36px; }
+        .header h1 { font-size: 1.75rem; font-weight: 700; letter-spacing: -0.02em; }
+        .header p { color: var(--muted); margin-top: 6px; font-size: 0.95rem; }
+        .grid {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 20px;
+            justify-content: center;
+            max-width: 720px;
+            width: 100%;
+        }
+        .device-card {
+            background: var(--surface);
+            border: 1px solid #334155;
+            border-radius: 14px;
+            padding: 20px 24px;
+            width: 190px;
+            text-align: center;
+            cursor: pointer;
+            transition: background 0.15s, border-color 0.15s, transform 0.15s;
+        }
+        .device-card:hover {
+            background: var(--surface-hover);
+            border-color: var(--accent);
+            transform: translateY(-2px);
+        }
+        .device-icon { font-size: 2rem; margin-bottom: 10px; }
+        .device-name { font-weight: 600; font-size: 0.95rem; }
+        .device-os { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
+        .empty { color: var(--muted); font-size: 0.95rem; padding: 24px; }
+        .me-badge {
+            margin-top: 44px;
+            background: var(--surface);
+            border: 1px solid #334155;
+            padding: 10px 20px;
+            border-radius: 999px;
+            font-size: 0.85rem;
+            color: var(--muted);
+        }
+        .me-badge strong { color: var(--accent); }
+        #status-bar {
+            position: fixed;
+            bottom: 24px;
+            background: var(--surface);
+            border: 1px solid var(--accent);
+            padding: 12px 20px;
+            border-radius: 10px;
+            font-size: 0.9rem;
+            display: none;
+            min-width: 260px;
+            text-align: center;
+        }
+        .progress-track {
+            width: 100%;
+            height: 6px;
+            background: #0f172a;
+            border-radius: 3px;
+            margin-top: 8px;
+            overflow: hidden;
+        }
+        .progress-fill {
+            height: 100%;
+            width: 0%;
+            background: var(--accent);
+            transition: width 0.08s linear;
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>LocalDrop</h1>
+        <p>Click a device on your network to send a file instantly</p>
+    </div>
+
+    <div id="device-grid" class="grid">
+        <div class="empty">Waiting for nearby devices...</div>
+    </div>
+
+    <div class="me-badge">
+        You are: <strong id="my-name">Connecting...</strong>
+    </div>
+
+    <input type="file" id="file-input" style="display: none;" />
+
+    <div id="status-bar">
+        <div id="status-text">Ready</div>
+        <div class="progress-track">
+            <div class="progress-fill" id="progress-fill"></div>
+        </div>
+    </div>
+
+    <script>
+        const CHUNK_SIZE = 16384; // 16 KB chunks for fast, reliable WebRTC DataChannel transfer
+        const wsProtocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
+        const ws = new WebSocket(`${wsProtocol}${location.host}/ws/drop/`);
+
+        let myInfo = null;
+        let selectedPeerId = null;
+        let peerConnection = null;
+        let dataChannel = null;
+
+        // Receiving state
+        let incomingFileMeta = null;
+        let receivedBuffers = [];
+        let receivedSize = 0;
+
+        const grid = document.getElementById('device-grid');
+        const myNameEl = document.getElementById('my-name');
+        const fileInput = document.getElementById('file-input');
+        const statusBar = document.getElementById('status-bar');
+        const statusText = document.getElementById('status-text');
+        const progressFill = document.getElementById('progress-fill');
+
+        function showStatus(text, percent = 0) {
+            statusBar.style.display = 'block';
+            statusText.textContent = text;
+            progressFill.style.width = `${percent}%`;
+        }
+
+        function hideStatusSoon(delay = 2500) {
+            setTimeout(() => { statusBar.style.display = 'none'; }, delay);
+        }
+
+        function getIcon(os) {
+            if (os.includes('iPhone') || os.includes('Android')) return '📱';
+            if (os.includes('Windows') || os.includes('Mac') || os.includes('Linux')) return '💻';
+            return '🖥️';
+        }
+
+        function renderPeers(peers) {
+            const others = peers.filter(p => !myInfo || p.id !== myInfo.id);
+            if (others.length === 0) {
+                grid.innerHTML = '<div class="empty">Open this page on another device to share files.</div>';
+                return;
+            }
+            grid.innerHTML = '';
+            others.forEach(peer => {
+                const card = document.createElement('div');
+                card.className = 'device-card';
+                card.innerHTML = `
+                    <div class="device-icon">${getIcon(peer.os)}</div>
+                    <div class="device-name">${peer.name}</div>
+                    <div class="device-os">${peer.os}</div>
+                `;
+                card.onclick = () => {
+                    selectedPeerId = peer.id;
+                    fileInput.value = '';
+                    fileInput.click();
+                };
+                grid.appendChild(card);
+            });
+        }
+
+        ws.onmessage = async (event) => {
+            const msg = JSON.parse(event.data);
+
+            if (msg.type === 'welcome') {
+                myInfo = msg.self;
+                myNameEl.textContent = `${myInfo.name} (${myInfo.os})`;
+            } else if (msg.type === 'peers') {
+                renderPeers(msg.peers);
+            } else if (msg.type === 'offer') {
+                await handleOffer(msg.sender, msg.offer);
+            } else if (msg.type === 'answer') {
+                if (peerConnection) {
+                    await peerConnection.setRemoteDescription(new RTCSessionDescription(msg.answer));
+                }
+            } else if (msg.type === 'candidate') {
+                if (peerConnection && msg.candidate) {
+                    await peerConnection.addIceCandidate(new RTCIceCandidate(msg.candidate));
+                }
+            }
+        };
+
+        function createPeerConnection(targetId) {
+            const pc = new RTCPeerConnection({ iceServers: [] }); // Local LAN needs no external STUN
+            pc.onicecandidate = (e) => {
+                if (e.candidate) {
+                    ws.send(JSON.stringify({
+                        type: 'candidate',
+                        target: targetId,
+                        candidate: e.candidate,
+                    }));
+                }
+            };
+            return pc;
+        }
+
+        fileInput.addEventListener('change', async () => {
+            const file = fileInput.files[0];
+            if (!file || !selectedPeerId) return;
+
+            peerConnection = createPeerConnection(selectedPeerId);
+            dataChannel = peerConnection.createDataChannel('fileTransfer');
+            dataChannel.binaryType = 'arraybuffer';
+
+            dataChannel.onopen = () => sendFile(file);
+
+            const offer = await peerConnection.createOffer();
+            await peerConnection.setLocalDescription(offer);
+
+            ws.send(JSON.stringify({
+                type: 'offer',
+                target: selectedPeerId,
+                offer: offer,
+            }));
+
+            showStatus(`Connecting to send ${file.name}...`, 0);
+        });
+
+        async function sendFile(file) {
+            // Send metadata first
+            dataChannel.send(JSON.stringify({
+                type: 'meta',
+                name: file.name,
+                size: file.size,
+                mime: file.type || 'application/octet-stream',
+            }));
+
+            let offset = 0;
+            const reader = new FileReader();
+
+            const readNextChunk = () => {
+                const slice = file.slice(offset, offset + CHUNK_SIZE);
+                reader.readAsArrayBuffer(slice);
+            };
+
+            reader.onload = (e) => {
+                const buffer = e.target.result;
+                const sendChunk = () => {
+                    if (dataChannel.bufferedAmount > 4 * 1024 * 1024) {
+                        setTimeout(sendChunk, 20);
+                        return;
+                    }
+                    dataChannel.send(buffer);
+                    offset += buffer.byteLength;
+                    const percent = Math.round((offset / file.size) * 100);
+                    showStatus(`Sending ${file.name} (${percent}%)`, percent);
+
+                    if (offset < file.size) {
+                        readNextChunk();
+                    } else {
+                        showStatus(`Sent ${file.name}!`, 100);
+                        hideStatusSoon();
+                    }
+                };
+                sendChunk();
+            };
+
+            readNextChunk();
+        }
+
+        async function handleOffer(senderId, offer) {
+            peerConnection = createPeerConnection(senderId);
+
+            peerConnection.ondatachannel = (event) => {
+                const channel = event.channel;
+                channel.binaryType = 'arraybuffer';
+
+                channel.onmessage = (e) => {
+                    if (typeof e.data === 'string') {
+                        const meta = JSON.parse(e.data);
+                        if (meta.type === 'meta') {
+                            incomingFileMeta = meta;
+                            receivedBuffers = [];
+                            receivedSize = 0;
+                            showStatus(`Receiving ${meta.name}...`, 0);
+                        }
+                        return;
+                    }
+
+                    receivedBuffers.push(e.data);
+                    receivedSize += e.data.byteLength;
+                    const percent = Math.round((receivedSize / incomingFileMeta.size) * 100);
+                    showStatus(`Receiving ${incomingFileMeta.name} (${percent}%)`, percent);
+
+                    if (receivedSize >= incomingFileMeta.size) {
+                        const blob = new Blob(receivedBuffers, { type: incomingFileMeta.mime });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = incomingFileMeta.name;
+                        document.body.appendChild(a);
+                        a.click();
+                        a.remove();
+                        URL.revokeObjectURL(url);
+
+                        showStatus(`Downloaded ${incomingFileMeta.name}!`, 100);
+                        hideStatusSoon();
+                    }
+                };
+            };
+
+            await peerConnection.setRemoteDescription(new RTCSessionDescription(offer));
+            const answer = await peerConnection.createAnswer();
+            await peerConnection.setLocalDescription(answer);
+
+            ws.send(JSON.stringify({
+                type: 'answer',
+                target: senderId,
+                answer: answer,
+            }));
+        }
+    </script>
+</body>
+</html>
