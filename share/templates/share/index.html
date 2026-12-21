@@ -24,9 +24,40 @@
             justify-content: center;
             padding: 24px;
         }
-        .header { text-align: center; margin-bottom: 36px; }
+        .header { text-align: center; margin-bottom: 24px; }
         .header h1 { font-size: 1.75rem; font-weight: 700; letter-spacing: -0.02em; }
         .header p { color: var(--muted); margin-top: 6px; font-size: 0.95rem; }
+        .room-bar {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+            justify-content: center;
+            flex-wrap: wrap;
+            margin-bottom: 28px;
+        }
+        .room-bar input {
+            background: var(--surface);
+            color: var(--text);
+            border: 1px solid #334155;
+            border-radius: 8px;
+            padding: 9px 12px;
+            font-size: 0.9rem;
+            width: 150px;
+            text-transform: uppercase;
+        }
+        .room-bar button {
+            background: var(--surface);
+            color: var(--text);
+            border: 1px solid #475569;
+            border-radius: 8px;
+            padding: 9px 14px;
+            font-size: 0.9rem;
+            cursor: pointer;
+        }
+        .room-bar button:hover {
+            border-color: var(--accent);
+            background: var(--surface-hover);
+        }
         .grid {
             display: flex;
             flex-wrap: wrap;
@@ -95,11 +126,17 @@
 <body>
     <div class="header">
         <h1>LocalDrop</h1>
-        <p>Click a device on your network to send a file instantly</p>
+        <p>Join the same room code with your friends, then click a device to send a file</p>
+    </div>
+
+    <div class="room-bar">
+        <input id="room-input" type="text" maxlength="16" placeholder="ROOM CODE" />
+        <button id="join-room-btn" type="button">Join Room</button>
+        <button id="copy-link-btn" type="button">Copy Invite Link</button>
     </div>
 
     <div id="device-grid" class="grid">
-        <div class="empty">Waiting for nearby devices...</div>
+        <div class="empty">Waiting for devices in this room...</div>
     </div>
 
     <div class="me-badge">
@@ -116,26 +153,38 @@
     </div>
 
     <script>
-        const CHUNK_SIZE = 16384; // 16 KB chunks for fast, reliable WebRTC DataChannel transfer
-        const wsProtocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
-        const ws = new WebSocket(`${wsProtocol}${location.host}/ws/drop/`);
+        const CHUNK_SIZE = 16384;
+        const RTC_CONFIG = {
+            iceServers: [
+                { urls: 'stun:stun.l.google.com:19302' },
+                { urls: 'stun:stun1.l.google.com:19302' },
+            ],
+        };
 
-        let myInfo = null;
-        let selectedPeerId = null;
-        let peerConnection = null;
-        let dataChannel = null;
+        const urlParams = new URLSearchParams(location.search);
+        let currentRoom = (urlParams.get('room') || 'FRIENDS').replace(/[^a-zA-Z0-9_-]/g, '').toUpperCase().slice(0, 16) || 'FRIENDS';
 
-        // Receiving state
-        let incomingFileMeta = null;
-        let receivedBuffers = [];
-        let receivedSize = 0;
-
+        const roomInput = document.getElementById('room-input');
+        const joinRoomBtn = document.getElementById('join-room-btn');
+        const copyLinkBtn = document.getElementById('copy-link-btn');
         const grid = document.getElementById('device-grid');
         const myNameEl = document.getElementById('my-name');
         const fileInput = document.getElementById('file-input');
         const statusBar = document.getElementById('status-bar');
         const statusText = document.getElementById('status-text');
         const progressFill = document.getElementById('progress-fill');
+
+        roomInput.value = currentRoom;
+
+        let ws = null;
+        let myInfo = null;
+        let selectedPeerId = null;
+        let peerConnection = null;
+        let dataChannel = null;
+
+        let incomingFileMeta = null;
+        let receivedBuffers = [];
+        let receivedSize = 0;
 
         function showStatus(text, percent = 0) {
             statusBar.style.display = 'block';
@@ -156,7 +205,7 @@
         function renderPeers(peers) {
             const others = peers.filter(p => !myInfo || p.id !== myInfo.id);
             if (others.length === 0) {
-                grid.innerHTML = '<div class="empty">Open this page on another device to share files.</div>';
+                grid.innerHTML = `<div class="empty">No other devices in room <strong>${currentRoom}</strong> yet. Share the invite link with a friend.</div>`;
                 return;
             }
             grid.innerHTML = '';
@@ -177,31 +226,74 @@
             });
         }
 
-        ws.onmessage = async (event) => {
-            const msg = JSON.parse(event.data);
-
-            if (msg.type === 'welcome') {
-                myInfo = msg.self;
-                myNameEl.textContent = `${myInfo.name} (${myInfo.os})`;
-            } else if (msg.type === 'peers') {
-                renderPeers(msg.peers);
-            } else if (msg.type === 'offer') {
-                await handleOffer(msg.sender, msg.offer);
-            } else if (msg.type === 'answer') {
-                if (peerConnection) {
-                    await peerConnection.setRemoteDescription(new RTCSessionDescription(msg.answer));
-                }
-            } else if (msg.type === 'candidate') {
-                if (peerConnection && msg.candidate) {
-                    await peerConnection.addIceCandidate(new RTCIceCandidate(msg.candidate));
-                }
+        function connectSocket() {
+            if (ws && ws.readyState < 2) {
+                ws.close();
             }
-        };
+
+            myInfo = null;
+            myNameEl.textContent = 'Connecting...';
+            grid.innerHTML = '<div class="empty">Connecting to room...</div>';
+
+            const wsProtocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
+            ws = new WebSocket(`${wsProtocol}${location.host}/ws/drop/?room=${encodeURIComponent(currentRoom)}`);
+
+            ws.onmessage = async (event) => {
+                const msg = JSON.parse(event.data);
+
+                if (msg.type === 'welcome') {
+                    myInfo = msg.self;
+                    currentRoom = msg.room;
+                    roomInput.value = currentRoom;
+                    myNameEl.textContent = `${myInfo.name} (${myInfo.os}) · Room ${currentRoom}`;
+                } else if (msg.type === 'peers') {
+                    renderPeers(msg.peers);
+                } else if (msg.type === 'offer') {
+                    await handleOffer(msg.sender, msg.offer);
+                } else if (msg.type === 'answer') {
+                    if (peerConnection) {
+                        await peerConnection.setRemoteDescription(new RTCSessionDescription(msg.answer));
+                    }
+                } else if (msg.type === 'candidate') {
+                    if (peerConnection && msg.candidate) {
+                        await peerConnection.addIceCandidate(new RTCIceCandidate(msg.candidate));
+                    }
+                }
+            };
+
+            ws.onclose = () => {
+                myNameEl.textContent = 'Disconnected';
+            };
+        }
+
+        joinRoomBtn.addEventListener('click', () => {
+            const nextRoom = (roomInput.value || 'FRIENDS').replace(/[^a-zA-Z0-9_-]/g, '').toUpperCase().slice(0, 16) || 'FRIENDS';
+            currentRoom = nextRoom;
+            const nextUrl = new URL(location.href);
+            nextUrl.searchParams.set('room', currentRoom);
+            history.replaceState({}, '', nextUrl);
+            connectSocket();
+        });
+
+        copyLinkBtn.addEventListener('click', async () => {
+            const inviteUrl = new URL(location.href);
+            inviteUrl.searchParams.set('room', currentRoom);
+            try {
+                await navigator.clipboard.writeText(inviteUrl.toString());
+                showStatus(`Copied invite link for room ${currentRoom}`, 100);
+                hideStatusSoon(1800);
+            } catch {
+                showStatus(inviteUrl.toString(), 100);
+            }
+        });
 
         function createPeerConnection(targetId) {
-            const pc = new RTCPeerConnection({ iceServers: [] }); // Local LAN needs no external STUN
+            if (peerConnection) {
+                peerConnection.close();
+            }
+            const pc = new RTCPeerConnection(RTC_CONFIG);
             pc.onicecandidate = (e) => {
-                if (e.candidate) {
+                if (e.candidate && ws && ws.readyState === WebSocket.OPEN) {
                     ws.send(JSON.stringify({
                         type: 'candidate',
                         target: targetId,
@@ -214,12 +306,11 @@
 
         fileInput.addEventListener('change', async () => {
             const file = fileInput.files[0];
-            if (!file || !selectedPeerId) return;
+            if (!file || !selectedPeerId || !ws || ws.readyState !== WebSocket.OPEN) return;
 
             peerConnection = createPeerConnection(selectedPeerId);
             dataChannel = peerConnection.createDataChannel('fileTransfer');
             dataChannel.binaryType = 'arraybuffer';
-
             dataChannel.onopen = () => sendFile(file);
 
             const offer = await peerConnection.createOffer();
@@ -235,7 +326,6 @@
         });
 
         async function sendFile(file) {
-            // Send metadata first
             dataChannel.send(JSON.stringify({
                 type: 'meta',
                 name: file.name,
@@ -321,12 +411,16 @@
             const answer = await peerConnection.createAnswer();
             await peerConnection.setLocalDescription(answer);
 
-            ws.send(JSON.stringify({
-                type: 'answer',
-                target: senderId,
-                answer: answer,
-            }));
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                    type: 'answer',
+                    target: senderId,
+                    answer: answer,
+                }));
+            }
         }
+
+        connectSocket();
     </script>
 </body>
 </html>
